@@ -432,6 +432,283 @@
         ]
       }
     },
+    "/v1/video": {
+      "put": {
+        "tags": [
+          "Camera"
+        ],
+        "summary": "Turn the live video on or off",
+        "description": "Turns the drone's video stream on (`true`) or off (`false`) so it can be watched with `GET /v1/video/stream`. Idempotent. `409` while a recording is active (stop it first) or while a movement is running. Works on the ground too.",
+        "operationId": "video_v1_video_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VideoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `X-API-Key`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not allowed in the current state (already flying, not flying, or another command is still running)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The drone did not accept or answer the command",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/v1/video/stream": {
+      "get": {
+        "tags": [
+          "Camera"
+        ],
+        "summary": "Watch the live video (MJPEG)",
+        "description": "A `multipart/x-mixed-replace` stream of JPEG pictures, about 10 per second, that browsers show in an `<img>` tag. The stream ends when the live video is turned off or the client disconnects. One viewer at a time. `409` if the live video is not on (`PUT /v1/video` first) or is already being watched. Does not send anything to the drone.",
+        "operationId": "video_stream_v1_video_stream_get",
+        "responses": {
+          "200": {
+            "description": "MJPEG stream",
+            "content": {
+              "multipart/x-mixed-replace": {}
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `X-API-Key`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not allowed in the current state (already flying, not flying, or another command is still running)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The drone did not accept or answer the command",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/v1/recordings": {
+      "get": {
+        "tags": [
+          "Camera"
+        ],
+        "summary": "List recordings",
+        "description": "Names of the finished recordings in the server's `RECORDINGS_DIR`, newest first. The recording in progress is not listed. Does not send anything to the drone.",
+        "operationId": "list_recordings_v1_recordings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `X-API-Key`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not allowed in the current state (already flying, not flying, or another command is still running)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The drone did not accept or answer the command",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/v1/recordings/{name}": {
+      "get": {
+        "tags": [
+          "Camera"
+        ],
+        "summary": "Download a recording",
+        "description": "Download one finished recording as an mp4 file. `404` for an unknown name, `409` while that file is still being recorded. Does not send anything to the drone.",
+        "operationId": "download_recording_v1_recordings__name__get",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "File name from `GET /v1/recordings`",
+              "examples": [
+                "tello-202611010130.mp4"
+              ],
+              "title": "Name"
+            },
+            "description": "File name from `GET /v1/recordings`"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The mp4 file",
+            "content": {
+              "video/mp4": {}
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `X-API-Key`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Not allowed in the current state (already flying, not flying, or another command is still running)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The drone did not accept or answer the command",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such recording",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/status": {
       "get": {
         "tags": [
@@ -574,6 +851,28 @@
         ],
         "title": "MoveRequest"
       },
+      "RecordingList": {
+        "properties": {
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Files",
+            "description": "Finished recordings, newest first",
+            "examples": [
+              [
+                "tello-202611010130.mp4"
+              ]
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "title": "RecordingList"
+      },
       "RecordingRequest": {
         "properties": {
           "enabled": {
@@ -647,6 +946,11 @@
             ],
             "title": "Recording File"
           },
+          "live_video": {
+            "type": "boolean",
+            "title": "Live Video",
+            "description": "Whether the live video is on"
+          },
           "battery": {
             "anyOf": [
               {
@@ -669,6 +973,7 @@
           "flying",
           "recording",
           "recording_file",
+          "live_video",
           "battery"
         ],
         "title": "StatusResult"
@@ -740,6 +1045,38 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "VideoRequest": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "description": "true turns the live video on, false turns it off",
+            "examples": [
+              true
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "VideoRequest"
+      },
+      "VideoResult": {
+        "properties": {
+          "live_video": {
+            "type": "boolean",
+            "title": "Live Video",
+            "description": "Whether the live video is on after this call"
+          }
+        },
+        "type": "object",
+        "required": [
+          "live_video"
+        ],
+        "title": "VideoResult"
       }
     },
     "securitySchemes": {
@@ -758,7 +1095,7 @@
     },
     {
       "name": "Camera",
-      "description": "Record the drone's video to an mp4 file on the server."
+      "description": "Live video, and recording the drone's video to an mp4 file on the server (list and download the recordings). Live video and recording cannot be on at the same time."
     },
     {
       "name": "Status",

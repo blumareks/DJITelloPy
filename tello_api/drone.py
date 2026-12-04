@@ -1,5 +1,8 @@
 """Thread-safe wrapper around :class:`djitellopy.Tello` used by the REST API."""
 import logging
+import io
+import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -10,6 +13,7 @@ from typing import Callable, Optional
 
 import av
 from djitellopy import Tello, TelloException
+from PIL import Image
 
 logger = logging.getLogger("tello_api")
 
@@ -28,8 +32,22 @@ _TURNS = {
 }
 
 
+# tello-YYYYMMDDHHMM.mp4 (start time, -2/-3... if the same minute is reused); the older
+# tello-YYYYMMDD-HHMMSS.mp4 form is still listed and downloadable.
+RECORDING_NAME = re.compile(r"tello-(?:[0-9]{12}(?:-[0-9]{1,3})?|[0-9]{8}-[0-9]{6})\.mp4")
+LIVE_FPS = 10                 # live view frame rate cap (the Pi has little CPU to spare)
+LIVE_JPEG_QUALITY = 70
+VIEWER_STALE_S = 5.0          # a viewer that has not asked for a frame this long is considered gone
+MAX_LISTED_RECORDINGS = 1000
+MAX_SAME_MINUTE_RECORDINGS = 99
+
+
 class Conflict(Exception):
     """The request cannot be performed in the current state (busy, not flying, ...)."""
+
+
+class NotFound(Exception):
+    """The requested recording does not exist."""
 
 
 class DroneCommandFailed(Exception):
@@ -98,6 +116,45 @@ class VideoRecorder:
             container.close()
 
 
+class LiveView:
+    """One viewer of the live video. Hands out JPEG frames at most ``LIVE_FPS`` times per second."""
+
+    def __init__(self, controller: "DroneController", reader, placeholder):
+        self._controller = controller
+        self._reader = reader
+        self._placeholder = placeholder      # the black image the library shows before the first frame
+        self._last = None
+        self._next_at = 0.0
+        self.last_seen = time.monotonic()
+        self.closed = False
+
+    def next_jpeg(self, wait: float = 1.0) -> Optional[bytes]:
+        """JPEG of the next new frame; ``b""`` if none arrived within ``wait`` s; None when the
+        live video has ended (turned off, viewer closed or service shutting down)."""
+        deadline = time.monotonic() + wait
+        while True:
+            self.last_seen = time.monotonic()
+            if self.closed or self._controller._live_reader is not self._reader or self._controller._stop.is_set():
+                return None
+            frame = self._reader.frame
+            if frame is not None and frame is not self._placeholder and frame is not self._last:
+                pause = self._next_at - time.monotonic()
+                if pause > 0:
+                    time.sleep(pause)
+                self._last = frame
+                self._next_at = time.monotonic() + 1.0 / LIVE_FPS
+                buffer = io.BytesIO()
+                Image.fromarray(frame).save(buffer, "JPEG", quality=LIVE_JPEG_QUALITY)
+                return buffer.getvalue()
+            if time.monotonic() >= deadline:
+                return b""
+            time.sleep(0.02)
+
+    def close(self):
+        self.closed = True
+        self._controller._release_viewer(self)
+
+
 class DroneController:
     """Serialises all access to one Tello and tracks flight/recording state.
 
@@ -117,6 +174,10 @@ class DroneController:
         self._tello: Optional[Tello] = None
         self._connected = False
         self._recorder: Optional[VideoRecorder] = None
+        self._live_reader = None                      # frame reader while live video is on
+        self._live_placeholder = None
+        self._viewer: Optional[LiveView] = None
+        self._viewer_guard = threading.Lock()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._aborted = threading.Event()
@@ -137,6 +198,7 @@ class DroneController:
             if self._recorder is not None:
                 self._recorder.stop()
                 self._recorder = None
+            self._live_reader = None
             if self._tello is not None:
                 self._tello.end()  # lands if flying, stops the video stream
                 self._tello = None
@@ -264,6 +326,68 @@ class DroneController:
     def _recording_active(self) -> bool:
         return self._recorder is not None and self._recorder.is_alive()
 
+    def _live_active(self) -> bool:
+        return self._live_reader is not None
+
+    def _release_viewer(self, viewer: "LiveView"):
+        with self._viewer_guard:
+            if self._viewer is viewer:
+                self._viewer = None
+
+    def open_viewer(self) -> "LiveView":
+        """Attach the single viewer of the live video. Conflict if video is off or already watched."""
+        with self._viewer_guard:
+            reader = self._live_reader
+            if reader is None:
+                raise Conflict("Live video is not on")
+            current = self._viewer
+            if (current is not None and not current.closed
+                    and time.monotonic() - current.last_seen < VIEWER_STALE_S):
+                raise Conflict("Live video is already being watched")
+            if current is not None:
+                current.closed = True
+            self._viewer = LiveView(self, reader, self._live_placeholder)
+            return self._viewer
+
+    def _new_recording_path(self) -> Path:
+        """tello-YYYYMMDDHHMM.mp4 from the start time; never overwrites an existing file."""
+        stem = "tello-{}".format(datetime.now().strftime("%Y%m%d%H%M"))
+        path = self._recordings_dir / (stem + ".mp4")
+        for number in range(2, MAX_SAME_MINUTE_RECORDINGS + 2):
+            try:
+                # The recorder thread creates the real file a moment later, so reserve the name now
+                # (O_EXCL fails if it exists) or two quick starts would pick the same one.
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                return path
+            except FileExistsError:
+                path = self._recordings_dir / "{}-{}.mp4".format(stem, number)
+        raise Conflict("Too many recordings were started in the same minute")
+
+    def list_recordings(self) -> list:
+        """Names of finished recordings, newest first (the one being recorded is not listed)."""
+        if not self._recordings_dir.is_dir():
+            return []
+        active = self._recorder.path.name if self._recording_active() else None
+        found = []
+        for path in self._recordings_dir.iterdir():
+            if (RECORDING_NAME.fullmatch(path.name) and path.name != active
+                    and path.is_file() and not path.is_symlink()):
+                found.append((path.stat().st_mtime, path.name))
+        found.sort(reverse=True)
+        return [name for _mtime, name in found[:MAX_LISTED_RECORDINGS]]
+
+    def recording_path(self, name: str) -> Path:
+        """Path of a finished recording. Raises NotFound (unknown or unsafe name) or Conflict."""
+        if not RECORDING_NAME.fullmatch(name):
+            raise NotFound()
+        path = self._recordings_dir / name
+        if (path.is_symlink() or not path.is_file()
+                or path.resolve().parent != self._recordings_dir.resolve()):
+            raise NotFound()
+        if self._recording_active() and self._recorder.path.name == name:
+            raise Conflict("This recording is still in progress")
+        return path
+
     # -- commands ----------------------------------------------------------------------------
 
     def takeoff(self):
@@ -331,8 +455,10 @@ class DroneController:
             if enabled:
                 if self._recording_active():
                     return self._recorder.path.name
+                if self._live_active():
+                    raise Conflict("Live video is on; turn it off before recording")
                 self._recordings_dir.mkdir(parents=True, exist_ok=True)
-                path = self._recordings_dir / "tello-{}.mp4".format(datetime.now().strftime("%Y%m%d-%H%M%S"))
+                path = self._new_recording_path()
                 try:
                     tello.streamon()
                     reader = tello.get_frame_read(with_queue=True)
@@ -341,6 +467,7 @@ class DroneController:
                         tello.streamoff()
                     except TelloException:
                         pass
+                    path.unlink(missing_ok=True)       # the reserved, still empty file
                     raise
                 self._recorder = VideoRecorder(reader, path)
                 self._recorder.start()
@@ -352,6 +479,33 @@ class DroneController:
             recorder.stop()
             tello.streamoff()
             return recorder.path.name
+
+    def set_live_video(self, enabled: bool) -> bool:
+        """Turn the live video on or off. Returns whether it is on afterwards. Idempotent."""
+        with self._session() as tello:
+            if enabled:
+                if self._live_active():
+                    return True
+                if self._recording_active():
+                    raise Conflict("A recording is active; stop it before starting live video")
+                try:
+                    tello.streamon()
+                    reader = tello.get_frame_read(with_queue=False)
+                except TelloException:
+                    try:
+                        tello.streamoff()
+                    except TelloException:
+                        pass
+                    raise
+                self._live_placeholder = reader.frame      # black image shown before the first frame
+                self._live_reader = reader
+                return True
+
+            if not self._live_active():
+                return False
+            self._live_reader = None                       # viewers notice this and end their stream
+            tello.streamoff()
+            return False
 
     def status(self) -> dict:
         battery = None
@@ -366,5 +520,6 @@ class DroneController:
             "flying": bool(self._tello is not None and self._tello.is_flying),
             "recording": recorder is not None,
             "recording_file": recorder.path.name if recorder else None,
+            "live_video": self._live_active(),
             "battery": battery,
         }

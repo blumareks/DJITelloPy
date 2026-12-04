@@ -121,8 +121,15 @@ All endpoints are under `/v1` and need the `X-API-Key` header. Request bodies ar
 | `POST /v1/land` | – | Land (interrupts any running command) |
 | `POST /v1/move/{up\|down\|left\|right\|forward\|back}` | `{"distance_cm": 20..500}` | Fly that distance (`forward`/`back` follow the direction the drone faces) |
 | `POST /v1/turn/{left\|right}` | `{"degrees": 1..360}` | Rotate |
-| `PUT /v1/recording` | `{"enabled": true\|false}` | Start/stop recording to an H.264 `.mp4` |
-| `GET /v1/status` | – | `connected`, `flying`, `recording`, `recording_file`, `battery` |
+| `PUT /v1/recording` | `{"enabled": true\|false}` | Start/stop recording to an H.264 `.mp4` named `tello-YYYYMMDDHHMM.mp4` (start time; `-2`, `-3` if the minute is reused) |
+| `GET /v1/recordings` | – | Finished recordings, newest first |
+| `GET /v1/recordings/{name}` | – | Download one recording (`404` unknown, `409` still recording) |
+| `PUT /v1/video` | `{"enabled": true\|false}` | Turn the live video on/off (`409` while recording) |
+| `GET /v1/video/stream` | – | MJPEG live video, ~10 fps, one viewer (`409` if video is off or already watched) |
+| `GET /v1/status` | – | `connected`, `flying`, `recording`, `recording_file`, `live_video`, `battery` |
+
+Live video and recording cannot be on at the same time (one reader of the drone's frames): starting one while
+the other is active returns `409`.
 
 Responses: `200` ok, `401` bad/missing key, `409` not allowed now (already flying, not flying, or another command still running), `422` invalid input, `502` the drone did not accept the command.
 
@@ -136,6 +143,8 @@ curl -X POST -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
      -d '{"degrees": 90}' http://<host>:8000/v1/turn/right
 curl -X PUT  -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
      -d '{"enabled": true}' http://<host>:8000/v1/recording
+curl -H "X-API-Key: $API_KEY" http://<host>:8000/v1/recordings
+curl -H "X-API-Key: $API_KEY" -O -J http://<host>:8000/v1/recordings/tello-202611010130.mp4
 curl -X POST -H "X-API-Key: $API_KEY" http://<host>:8000/v1/abort
 curl -X POST -H "X-API-Key: $API_KEY" http://<host>:8000/v1/land
 ```
@@ -212,6 +221,41 @@ Set the CA bundle in the page, or start with `FLEET_UI_CA_BUNDLE=fleet_ui/certs/
   without a passphrase removes keys saved earlier. The file is created with owner-only permissions.
 - Every call is logged as `drone N, ip, command, response` in the terminal running Streamlit and in the page.
 
+### 4. Video and recordings
+The **Video and recording** section has one row per drone and two fleet-wide buttons.
+
+| Control | What it does |
+|---|---|
+| **Start video** / **Stop video** | turns the drone's live video on/off (`PUT /v1/video`) |
+| **Open video** | link button, opens the live image in a new browser tab (enabled while the live video is on) |
+| **Start recording** / **Stop recording** | records to a file on the drone's computer (`PUT /v1/recording`) |
+| **Download** | link button, downloads the latest finished recording of that drone |
+| **Start all recordings** / **Stop all recordings** | the same recording call on every valid drone at once; one drone failing does not stop the others |
+
+- Recordings are named `tello-YYYYMMDDHHMM.mp4` (a `-2`, `-3` ... is added if the same minute is used again) from
+  the clock of the drone's computer, so keep the clocks of the Raspberry Pis in sync. Files stay on each Pi.
+- **Live video and recording exclude each other on a drone** (the service answers `409`). Stop the live video
+  before a script that contains `record on`, otherwise that step fails and halts the run.
+- The video and recording buttons are off while a script runs (a press would take the drone's command lock and
+  make the script's next command fail). **Download** and already open video tabs keep working.
+- What each drone is doing (`live video`, `recording <file>`) comes from its status, so it is right after a page
+  reload. Press **Status** to refresh it (this also refreshes the file behind **Download**).
+- Restart the drone services after updating: the old ones do not have the video and recording-list endpoints
+  (the page then shows the service's error).
+- Live view is about 10 frames per second, JPEG quality 70, one viewer per drone.
+
+How the video reaches the browser: the browser cannot send the `X-API-Key` header from an image tag, and it
+should not know the key. The Fleet UI therefore starts a small relay **on `127.0.0.1` only** (random free port);
+the relay fetches the stream or file from the drone over HTTPS (certificate validation on) with the key in the
+header. The link behind **Open video** / **Download** carries a random per-process token once; the relay
+swaps it for an `HttpOnly`, `SameSite=Strict` cookie and redirects to a URL without it. The relay checks the
+`Host` header, sends no CORS headers, only reaches drones listed in the page, and the browser needs no trust for
+the drones' certificate authority. The token is not an API key, but it is still a secret in a URL, which is a
+deliberate deviation from the "no secrets in URLs" rule (accepted for this loopback-only link). The compliant
+alternative is a single-use ticket per viewing. Because the relay lives in the Streamlit process, the links
+work from a browser on the same computer; if you open the page from another machine, the links point to that
+machine's own `127.0.0.1` and will not work.
+
 ### Security notes
 The page itself has no login: keep it on loopback or a trusted host. Certificates are always verified; there
 is no option to turn that off.
@@ -219,7 +263,7 @@ is no option to turn that off.
 ### Tests
 ```
 pip install -r fleet_ui/requirements-dev.txt
-python -m pytest tests/test_fleet_steps.py tests/test_fleet_engine.py tests/test_fleet_storage.py tests/test_fleet_page.py
+python -m pytest tests/test_fleet_steps.py tests/test_fleet_engine.py tests/test_fleet_storage.py tests/test_fleet_relay.py tests/test_fleet_page.py
 ```
 
 ## Usage

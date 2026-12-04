@@ -16,6 +16,7 @@ import streamlit as st  # noqa: E402
 from fleet_ui import storage  # noqa: E402
 from fleet_ui.client import DEFAULT_NETWORK, check_ca_bundle, check_drone  # noqa: E402
 from fleet_ui.engine import RUNNING, FleetEngine, configure_console_logging  # noqa: E402
+from fleet_ui.relay import VideoRelay  # noqa: E402
 from fleet_ui.steps import Step, StepError, parse_row, SYNTAX_HELP  # noqa: E402
 
 DEFAULT_PORT = "8000"
@@ -30,7 +31,14 @@ def get_engine() -> FleetEngine:
     return FleetEngine()
 
 
+@st.cache_resource
+def get_relay() -> VideoRelay:
+    """One loopback relay per server process (live video and downloads for the browser)."""
+    return VideoRelay()
+
+
 engine = get_engine()
+relay = get_relay()
 running = engine.is_running
 
 
@@ -113,6 +121,42 @@ def _cell(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _media_state(info, file_name) -> str:
+    """Markdown for what a drone is doing with its camera, from its last known status."""
+    if info is None or not info.reachable:
+        return ""
+    parts = []
+    if info.live_video:
+        parts.append(":blue[live video]")
+    if info.recording:
+        parts.append(":red[recording {}]".format(info.recording_file) if info.recording_file
+                     else ":red[recording]")
+    elif file_name:
+        parts.append("last file `{}`".format(file_name))
+    return ", ".join(parts)
+
+
+def _media_action(action: str, targets, bundle, skipped_rows: bool) -> None:
+    """Run one video/recording action on (number, config) pairs and leave messages for the next draw."""
+    numbers = [n for n, _config in targets]
+    configs_ = [config for _n, config in targets]
+    if action in ("rec_on", "rec_off"):
+        results = engine.set_recording(configs_, action == "rec_on", bundle, numbers)
+    else:
+        results = engine.set_live_video(configs_, action == "video_on", bundle, numbers)
+        if action == "video_off":
+            for number in numbers:
+                relay.close_viewers(number)
+    messages = [("warning", "Some drone rows are invalid and were skipped.")] if skipped_rows else []
+    for number, result in zip(numbers, results):
+        level = "success" if result.ok else ("warning" if result.skipped else "error")
+        messages.append((level, "drone {}: {}".format(number, result.text)))
+    if any(not r.skipped for r in results):
+        engine.read_status(configs_, bundle, numbers)      # show the real state after the call
+    st.session_state["_media_notices"] = messages
+    st.rerun()
+
+
 st.set_page_config(page_title="Tello fleet", layout="wide")
 _init_state()
 st.session_state["_was_running"] = running
@@ -152,11 +196,13 @@ for number, drone_id in enumerate(st.session_state.drone_ids, start=1):
 st.button("Add drone", on_click=_add_drone, disabled=running)
 
 configs = []
+valid_by_number = {}
 drone_errors = []
 for number, _drone_id, ip, port, key in drone_inputs:
     config, problems = check_drone(ip, port, key)
     if config:
         configs.append(config)
+        valid_by_number[number] = config
     drone_errors.extend("drone {}: {}".format(number, p) for p in problems)
 endpoints = [(c.ip, c.port) for c in configs]
 if len(set(endpoints)) != len(endpoints):
@@ -172,6 +218,8 @@ ca_bundle = st.text_input(
 ca_error = check_ca_bundle(ca_bundle.strip())
 if ca_error:
     st.error(ca_error)
+media_bundle = None if ca_error else (ca_bundle.strip() or None)
+relay.sync(valid_by_number, media_bundle)       # only drones from this table can be reached
 
 # ----- script -----
 st.subheader("Script")
@@ -233,8 +281,55 @@ elif status_clicked:
     else:
         valid_configs = [check_drone(ip, port, key)[0] for _n, _d, ip, port, key in valid]
         bundle = None if ca_error else (ca_bundle.strip() or None)
-        engine.read_status(valid_configs, bundle, [n for n, *_ in valid])
+        valid_numbers = [n for n, *_ in valid]
+        engine.read_status(valid_configs, bundle, valid_numbers)
+        engine.refresh_recordings(valid_configs, bundle, valid_numbers)    # for the Download buttons
         st.rerun()   # redraw the rows with the new colours
+
+# ----- video and recording -----
+st.subheader("Video and recording")
+st.caption("Live video and recording exclude each other on a drone. Stop the live video before a script "
+           "that starts a recording. These buttons are off while a script runs. Video opens in a new tab "
+           "through a local relay on this computer: the browser never sees the API keys. Recordings stay "
+           "on each drone's computer; **Download** fetches the latest finished one. Press **Status** to "
+           "refresh what each drone is doing.")
+for level, text in st.session_state.pop("_media_notices", []):
+    getattr(st, level)(text)
+
+MEDIA_COLUMNS = [3, 1.2, 1.2, 1.3, 1.5, 1.5, 1.4]
+all_on, all_off, _gap = st.columns([1.5, 1.5, 6])
+media_action = None
+if all_on.button("Start all recordings", disabled=running, width="stretch"):
+    media_action = ("rec_on", list(valid_by_number.items()))
+if all_off.button("Stop all recordings", disabled=running, width="stretch"):
+    media_action = ("rec_off", list(valid_by_number.items()))
+for number, drone_id, ip, port, _key in drone_inputs:
+    valid = number in valid_by_number
+    off = running or not valid
+    info = engine.info_for(ip, port)
+    file_name = engine.last_recording(ip, port) if valid else None
+    c_name, c_von, c_voff, c_open, c_ron, c_roff, c_down = st.columns(MEDIA_COLUMNS, vertical_alignment="center")
+    state_text = _media_state(info, file_name)
+    c_name.markdown("drone {}{}".format(number, " - " + state_text if state_text else ""))
+    if c_von.button("Start video", key="video_on_{}".format(drone_id), disabled=off, width="stretch"):
+        media_action = ("video_on", [(number, valid_by_number[number])])
+    if c_voff.button("Stop video", key="video_off_{}".format(drone_id), disabled=off, width="stretch"):
+        media_action = ("video_off", [(number, valid_by_number[number])])
+    c_open.link_button("Open video", relay.viewer_url(number),
+                       disabled=not (valid and info is not None and info.live_video), width="stretch")
+    if c_ron.button("Start recording", key="rec_on_{}".format(drone_id), disabled=off, width="stretch"):
+        media_action = ("rec_on", [(number, valid_by_number[number])])
+    if c_roff.button("Stop recording", key="rec_off_{}".format(drone_id), disabled=off, width="stretch"):
+        media_action = ("rec_off", [(number, valid_by_number[number])])
+    still_recording = info is not None and info.recording and info.recording_file == file_name
+    c_down.link_button("Download", relay.download_url(number, file_name) if file_name else relay.viewer_url(number),
+                       disabled=not (valid and file_name and not still_recording), width="stretch")
+if media_action:
+    if not media_action[1]:
+        st.error("No valid drone to send this to.")
+    else:
+        _media_action(media_action[0], media_action[1], media_bundle,
+                      len(valid_by_number) < len(drone_inputs))
 
 # ----- save / load -----
 st.subheader("Save setup")

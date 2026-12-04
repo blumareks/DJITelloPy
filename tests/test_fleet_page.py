@@ -9,10 +9,35 @@ from streamlit.proto.TextInput_pb2 import TextInput
 from streamlit.testing.v1 import AppTest
 
 import fleet_ui.engine as engine_module
+import fleet_ui.relay as relay_module
 from fleet_ui.client import DroneInfo
-from fleet_ui.engine import IDLE, RunState
+from fleet_ui.engine import IDLE, MediaResult, RunState
 
 PAGE = str(Path(__file__).resolve().parent.parent / "fleet_ui" / "fleet_ui.py")
+
+
+class FakeRelay:
+    """Stands in for the loopback relay: no socket, fixed token."""
+    instance = None
+
+    def __init__(self):
+        FakeRelay.instance = self
+        self.port, self.token = 4321, "relay-token"
+        self.synced = {}
+        self.bundle = None
+        self.closed = []
+
+    def sync(self, drones, ca_bundle=None):
+        self.synced, self.bundle = dict(drones), ca_bundle
+
+    def close_viewers(self, number):
+        self.closed.append(number)
+
+    def viewer_url(self, number):
+        return "http://127.0.0.1:{}/v/{}?t={}".format(self.port, number, self.token)
+
+    def download_url(self, number, file_name):
+        return "http://127.0.0.1:{}/d/{}/{}?t={}".format(self.port, number, file_name, self.token)
 
 
 class RecordingEngine:
@@ -24,6 +49,8 @@ class RecordingEngine:
         self.running = False
         self.infos = {}        # ip -> DroneInfo returned by read_status
         self.known = {}        # (ip, port) -> last DroneInfo, like the real engine remembers
+        self.files = {}        # (ip, port) -> latest recording file name
+        self.media = {}        # ip -> MediaResult returned by set_recording / set_live_video
 
     def read_status(self, drones, ca_bundle=None, numbers=None):
         self.calls.append(("read_status", [d.ip for d in drones], list(numbers or [])))
@@ -34,6 +61,25 @@ class RecordingEngine:
 
     def info_for(self, ip, port):
         return self.known.get((ip.strip(), str(port).strip()))
+
+    def last_recording(self, ip, port):
+        return self.files.get((ip.strip(), str(port).strip()))
+
+    def _media(self, name, drones, enabled, numbers):
+        self.calls.append((name, [d.ip for d in drones], enabled, list(numbers or [])))
+        if self.running:
+            return [MediaResult(False, "not sent: a script is running", skipped=True) for _ in drones]
+        return [self.media.get(d.ip, MediaResult(True, "200 ok")) for d in drones]
+
+    def set_recording(self, drones, enabled, ca_bundle=None, numbers=None):
+        return self._media("set_recording", drones, enabled, numbers)
+
+    def set_live_video(self, drones, enabled, ca_bundle=None, numbers=None):
+        return self._media("set_live_video", drones, enabled, numbers)
+
+    def refresh_recordings(self, drones, ca_bundle=None, numbers=None):
+        self.refreshed = [d.ip for d in drones]
+        return [None for _ in drones]
 
     def state(self):
         return RunState(IDLE)
@@ -57,6 +103,12 @@ class RecordingEngine:
 
     def land_all(self, drones=(), ca_bundle=None):
         self.calls.append(("land_all", list(drones)))
+
+
+@pytest.fixture(autouse=True)
+def fake_relay(monkeypatch):
+    """No test opens a real listening socket for the page."""
+    monkeypatch.setattr(relay_module, "VideoRelay", FakeRelay)
 
 
 @pytest.fixture(autouse=True)
@@ -406,3 +458,168 @@ def test_label_follows_the_engine_and_hides_stale_ip(app):
     assert label_text(app, 1) == "**drone 1** :red[**on ground 49%**]"
     app.text_input(key="port_0").set_value("8001").run()                        # other endpoint: no status
     assert label_text(app, 1) == "**drone 1**"
+
+
+# ----- video and recording -----
+FILE = "tello-202611160629.mp4"
+KEY = "k" * 40
+
+
+def link(at, label, index=0):
+    """The nth link button with this label (rendered as a link button element)."""
+    return [b for b in at.get("link_button") if b.proto.label == label][index]
+
+
+def one_drone(app):
+    fill_drone(app, 0, "192.168.4.11", KEY)
+    app.run()
+    return RecordingEngine.instance
+
+
+def test_media_buttons_exist_per_drone_and_for_all(app):
+    labels = [b.label for b in app.button]
+    for label in ("Start all recordings", "Stop all recordings", "Start video", "Stop video",
+                  "Start recording", "Stop recording"):
+        assert label in labels
+    assert len(link(app, "Open video").proto.url) > 0 and link(app, "Download")
+
+
+def test_media_buttons_are_disabled_for_an_invalid_drone_row(app):
+    for label in ("Start video", "Stop video", "Start recording", "Stop recording"):
+        assert button(app, label).disabled
+    assert link(app, "Open video").proto.disabled and link(app, "Download").proto.disabled
+
+
+def test_start_and_stop_video_wiring_and_viewers_closed_on_stop(app):
+    engine = one_drone(app)
+    button(app, "Start video").click().run()
+    assert engine.calls[-2] == ("set_live_video", ["192.168.4.11"], True, [1])
+    assert engine.calls[-1][0] == "read_status"             # real state is read back after the call
+    assert FakeRelay.instance.closed == []
+    assert any("drone 1: 200 ok" in s.value for s in app.success)
+    button(app, "Stop video").click().run()
+    assert engine.calls[-2] == ("set_live_video", ["192.168.4.11"], False, [1])
+    assert FakeRelay.instance.closed == [1]
+
+
+def test_start_and_stop_recording_wiring(app):
+    engine = one_drone(app)
+    engine.media["192.168.4.11"] = MediaResult(True, "200 recording on " + FILE, file=FILE)
+    button(app, "Start recording").click().run()
+    assert engine.calls[-2] == ("set_recording", ["192.168.4.11"], True, [1])
+    assert any(FILE in s.value for s in app.success)
+    button(app, "Stop recording").click().run()
+    assert engine.calls[-2] == ("set_recording", ["192.168.4.11"], False, [1])
+
+
+def test_start_and_stop_all_recordings_use_every_valid_drone(app):
+    button(app, "Add drone").click().run()
+    button(app, "Add drone").click().run()
+    fill_drone(app, 0, "192.168.4.11", KEY)
+    fill_drone(app, 1, "192.168.4.12", "j" * 40)           # drone 3 stays invalid
+    app.run()
+    button(app, "Start all recordings").click().run()
+    engine = RecordingEngine.instance
+    assert [c for c in engine.calls if c[0] == "set_recording"][-1] == (
+        "set_recording", ["192.168.4.11", "192.168.4.12"], True, [1, 2])
+    assert any("invalid and were skipped" in w.value for w in app.warning)
+    button(app, "Stop all recordings").click().run()
+    assert [c for c in engine.calls if c[0] == "set_recording"][-1][2] is False
+
+
+def test_all_buttons_refuse_when_no_drone_is_valid(app):
+    button(app, "Start all recordings").click().run()
+    assert any("No valid drone" in e.value for e in app.error)
+    assert not [c for c in RecordingEngine.instance.calls if c[0] == "set_recording"]
+
+
+def test_failure_of_one_drone_is_shown_as_an_error(app):
+    engine = one_drone(app)
+    engine.media["192.168.4.11"] = MediaResult(False, "409 Recording is on")
+    button(app, "Start video").click().run()
+    assert any("drone 1: 409 Recording is on" in e.value for e in app.error)
+
+
+def test_relay_only_knows_the_valid_drones_and_the_ca_bundle(app, tmp_path):
+    engine = one_drone(app)
+    relay = FakeRelay.instance
+    assert list(relay.synced) == [1] and relay.synced[1].ip == "192.168.4.11" and relay.bundle is None
+    ca = tmp_path / "ca.pem"
+    ca.write_text("x")
+    app.text_input(key="ca_bundle").set_value(str(ca)).run()
+    assert relay.bundle == str(ca)
+    app.text_input(key="ip_0").set_value("10.0.0.1").run()       # invalid -> unreachable through the relay
+    assert relay.synced == {}
+
+
+def test_state_and_links_follow_the_known_status(app):
+    engine = one_drone(app)
+    assert link(app, "Open video").proto.disabled and link(app, "Download").proto.disabled
+    engine.known[("192.168.4.11", "8000")] = DroneInfo(True, False, 80, True, False, None, True)
+    engine.files[("192.168.4.11", "8000")] = FILE
+    app.run()
+    assert not link(app, "Open video").proto.disabled
+    assert link(app, "Open video").proto.url == "http://127.0.0.1:4321/v/1?t=relay-token"
+    assert not link(app, "Download").proto.disabled
+    assert link(app, "Download").proto.url == "http://127.0.0.1:4321/d/1/{}?t=relay-token".format(FILE)
+    assert any("live video" in m.value and "last file" in m.value for m in app.markdown)
+
+
+def test_download_is_disabled_while_that_file_is_still_being_recorded(app):
+    engine = one_drone(app)
+    engine.known[("192.168.4.11", "8000")] = DroneInfo(True, False, 80, True, True, FILE, False)
+    engine.files[("192.168.4.11", "8000")] = FILE
+    app.run()
+    assert link(app, "Download").proto.disabled
+    assert any("recording " + FILE in m.value for m in app.markdown)
+
+
+def test_status_button_also_refreshes_the_recording_list(app):
+    engine = one_drone(app)
+    button(app, "Status").click().run()
+    assert engine.refreshed == ["192.168.4.11"]
+
+
+def test_media_buttons_are_disabled_while_running_but_download_is_not(monkeypatch):
+    st.cache_resource.clear()
+
+    class Busy(RecordingEngine):
+        def __init__(self):
+            super().__init__()
+            self.running = True
+            self.known[("192.168.4.11", "8000")] = DroneInfo(True, True, 80, True, False, None, True)
+            self.files[("192.168.4.11", "8000")] = FILE
+
+        def state(self):
+            return RunState("running", 1, 3, "takeoff", ("running",))
+
+    monkeypatch.setattr(engine_module, "FleetEngine", Busy)
+    monkeypatch.setattr(engine_module, "configure_console_logging", lambda: None)
+    at = AppTest.from_file(PAGE, default_timeout=30)
+    at.session_state["drone_ids"] = [0]
+    at.session_state["next_drone_id"] = 1
+    at.session_state["ip_0"], at.session_state["port_0"], at.session_state["key_0"] = "192.168.4.11", "8000", KEY
+    at.session_state["ca_bundle"] = ""
+    at.session_state["script_base"] = ["takeoff"]
+    at.session_state["load_error"] = None
+    at.session_state["encrypted_keys"] = None
+    at.session_state["saved_ips"] = []
+    at.run()
+    assert not at.exception
+    for label in ("Start all recordings", "Stop all recordings", "Start video", "Stop video",
+                  "Start recording", "Stop recording"):
+        assert button(at, label).disabled, label
+    assert not link(at, "Download").proto.disabled and not link(at, "Open video").proto.disabled
+    st.cache_resource.clear()
+
+
+def test_no_api_key_appears_in_any_rendered_element(app):
+    engine = one_drone(app)
+    engine.known[("192.168.4.11", "8000")] = DroneInfo(True, False, 80, True, False, None, True)
+    engine.files[("192.168.4.11", "8000")] = FILE
+    app.run()
+    button(app, "Start video").click().run()
+    # the (masked) password field holds the key by design; nothing else may show it
+    rendered = " ".join(str(getattr(e, "value", "")) + str(getattr(e.proto, "url", "")) + str(getattr(e, "label", ""))
+                        for e in app.main if e.type != "text_input")
+    assert KEY not in rendered and "Start video" in rendered

@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from .client import (CallResult, DroneConfig, DroneInfo, TelloApiClient, clean_text, endpoint_key,
-                     info_from_result)
+                     info_from_result, valid_recording_name)
 from .steps import Step
 
 logger = logging.getLogger("fleet_ui")
@@ -45,6 +45,15 @@ class RunState:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class MediaResult:
+    """Outcome of one media call (video/recording) on one drone."""
+    ok: bool
+    text: str                      # short message for the operator
+    skipped: bool = False          # not sent (a script run is in progress)
+    file: Optional[str] = None     # recording file name reported by the drone, if any
+
+
 class FleetEngine:
     def __init__(self, client_factory: ClientFactory = TelloApiClient, max_log_lines: int = 2000):
         self._factory = client_factory
@@ -56,6 +65,7 @@ class FleetEngine:
         self._thread: Optional[threading.Thread] = None
         self._active: Optional[Tuple[Tuple[DroneConfig, ...], Optional[str]]] = None
         self._infos: Dict[Tuple[str, str], DroneInfo] = {}   # last known state per (ip, port)
+        self._files: Dict[Tuple[str, str], str] = {}         # latest recording file per (ip, port)
 
     # ----- read side (used by the UI) -----
     def state(self) -> RunState:
@@ -74,6 +84,11 @@ class FleetEngine:
         """Last status known for this drone (from the Status button or from a run), if any."""
         with self._lock:
             return self._infos.get(endpoint_key(ip, port))
+
+    def last_recording(self, ip: str, port) -> Optional[str]:
+        """Latest recording file name seen for this drone (started/stopped here, or in its status)."""
+        with self._lock:
+            return self._files.get(endpoint_key(ip, port))
 
     def clear_log(self) -> None:
         with self._lock:
@@ -124,6 +139,71 @@ class FleetEngine:
         clients = [self._factory(d, ca_bundle) for d in drones]
         return self._poll_status(drones, clients, numbers)
 
+    # ----- video and recording (not allowed while a script run is in progress) -----
+    def set_recording(self, drones: Sequence[DroneConfig], enabled: bool,
+                      ca_bundle: Optional[str] = None,
+                      numbers: Optional[Sequence[int]] = None) -> List[MediaResult]:
+        """Start or stop the recording on every given drone at once; one drone failing does not
+        stop the others."""
+        return self._media(drones, ca_bundle, numbers, lambda client: client.set_recording(enabled))
+
+    def set_live_video(self, drones: Sequence[DroneConfig], enabled: bool,
+                       ca_bundle: Optional[str] = None,
+                       numbers: Optional[Sequence[int]] = None) -> List[MediaResult]:
+        """Turn the live video on or off on every given drone at once."""
+        return self._media(drones, ca_bundle, numbers, lambda client: client.set_live_video(enabled))
+
+    def refresh_recordings(self, drones: Sequence[DroneConfig], ca_bundle: Optional[str] = None,
+                           numbers: Optional[Sequence[int]] = None) -> List[Optional[str]]:
+        """Remember the newest finished recording of each drone (for the Download buttons).
+        Safe during a run: it only reads."""
+        drones = tuple(drones)
+        if not drones:
+            return []
+        numbers = self._numbers(drones, numbers)
+        clients = [self._factory(d, ca_bundle) for d in drones]
+
+        def send(i: int) -> Optional[str]:
+            label, result = clients[i].list_recordings()
+            self._log_call(numbers[i], drones[i], label, result.text)
+            files = (result.data or {}).get("files") if result.ok else None
+            newest = next((f for f in files if valid_recording_name(f)), None) if isinstance(files, list) else None
+            if newest is not None:
+                with self._lock:
+                    self._files[endpoint_key(drones[i].ip, drones[i].port)] = newest
+            return newest
+
+        return self._fan_out(len(drones), send)
+
+    @staticmethod
+    def _numbers(drones: Sequence[DroneConfig], numbers: Optional[Sequence[int]]) -> Tuple[int, ...]:
+        return tuple(numbers) if numbers else tuple(range(1, len(drones) + 1))
+
+    def _media(self, drones: Sequence[DroneConfig], ca_bundle: Optional[str],
+               numbers: Optional[Sequence[int]], call) -> List[MediaResult]:
+        drones = tuple(drones)
+        if not drones:
+            return []
+        if self.is_running:
+            # A media call takes the drone's command lock; during a run it would make the script's
+            # next command fail with 409 and halt the run.
+            return [MediaResult(False, "not sent: a script is running", skipped=True) for _ in drones]
+        numbers = self._numbers(drones, numbers)
+        clients = [self._factory(d, ca_bundle) for d in drones]
+
+        def send(i: int) -> MediaResult:
+            label, result = call(clients[i])
+            self._log_call(numbers[i], drones[i], label, result.text)
+            name = (result.data or {}).get("file") if result.ok else None
+            if valid_recording_name(name):
+                with self._lock:
+                    self._files[endpoint_key(drones[i].ip, drones[i].port)] = name
+            else:
+                name = None
+            return MediaResult(result.ok, result.text, file=name)
+
+        return self._fan_out(len(drones), send)
+
     def _poll_status(self, drones: Tuple[DroneConfig, ...], clients: List[TelloApiClient],
                      numbers: Sequence[int]) -> List[DroneInfo]:
         """GET /v1/status on every drone at once; log each answer and remember it."""
@@ -133,7 +213,10 @@ class FleetEngine:
             self._log_call(numbers[i], drones[i], label, result.text)
             info = info_from_result(result)
             with self._lock:
-                self._infos[endpoint_key(drones[i].ip, drones[i].port)] = info
+                key = endpoint_key(drones[i].ip, drones[i].port)
+                self._infos[key] = info
+                if info.recording_file:
+                    self._files[key] = info.recording_file
             return info
 
         return self._fan_out(len(drones), send)

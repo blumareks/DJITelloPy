@@ -7,6 +7,7 @@ travels in the ``X-API-Key`` header - it is never part of a URL, log line or ``r
 import ipaddress
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -49,13 +50,25 @@ def endpoint_key(ip, port) -> Tuple[str, str]:
     return str(ip).strip(), port_text
 
 
+RECORDING_FILE = re.compile(r"tello-(?:[0-9]{12}(?:-[0-9]{1,3})?|[0-9]{8}-[0-9]{6})\.mp4")
+
+
+def valid_recording_name(name) -> bool:
+    return isinstance(name, str) and len(name) <= 64 and RECORDING_FILE.fullmatch(name) is not None
+
+
 @dataclass(frozen=True)
 class DroneInfo:
-    """What `GET /v1/status` told us about one drone (reachable=False if there was no answer)."""
+    """What `GET /v1/status` told us about one drone (reachable=False if there was no answer).
+
+    ``recording`` / ``live_video`` are False for an older service that does not report them."""
     reachable: bool
     flying: bool = False
     battery: Optional[int] = None
     connected: bool = False
+    recording: bool = False
+    recording_file: Optional[str] = None
+    live_video: bool = False
 
 
 def info_from_result(result: CallResult) -> DroneInfo:
@@ -65,7 +78,11 @@ def info_from_result(result: CallResult) -> DroneInfo:
     battery = data.get("battery")
     if not isinstance(battery, int) or isinstance(battery, bool) or not 0 <= battery <= 100:
         battery = None
-    return DroneInfo(True, data["flying"], battery, data.get("connected") is True)
+    recording_file = data.get("recording_file")
+    return DroneInfo(True, data["flying"], battery, data.get("connected") is True,
+                     data.get("recording") is True,
+                     recording_file if valid_recording_name(recording_file) else None,
+                     data.get("live_video") is True)
 
 
 def clean_text(text: str, limit: int = MAX_TEXT) -> str:
@@ -123,9 +140,18 @@ def _describe_response(response: requests.Response) -> str:
             return clean_text(body["detail"])
         if "flying" in body:
             battery = body.get("battery")
-            return clean_text("{}, battery {}".format(
+            text = "{}, battery {}".format(
                 "flying" if body["flying"] is True else "on ground",
-                "{}%".format(battery) if isinstance(battery, int) else "unknown"))
+                "{}%".format(battery) if isinstance(battery, int) else "unknown")
+            if body.get("recording") is True:
+                text += ", recording"
+            if body.get("live_video") is True:
+                text += ", live video"
+            return clean_text(text)
+        if "live_video" in body:
+            return "live video " + ("on" if body["live_video"] is True else "off")
+        if isinstance(body.get("files"), list):
+            return "{} recording(s)".format(len(body["files"]))
         if "recording" in body:
             text = "recording " + ("on" if body["recording"] else "off")
             if body.get("file"):
@@ -186,6 +212,17 @@ class TelloApiClient:
 
     def status(self) -> Tuple[str, CallResult]:
         return "status", self._call("GET", "/v1/status", None, TIMEOUT_STATUS_S)
+
+    def set_recording(self, enabled: bool) -> Tuple[str, CallResult]:
+        return ("record on" if enabled else "record off"), self._call(
+            "PUT", "/v1/recording", {"enabled": enabled}, TIMEOUT_RECORD_S)
+
+    def set_live_video(self, enabled: bool) -> Tuple[str, CallResult]:
+        return ("video on" if enabled else "video off"), self._call(
+            "PUT", "/v1/video", {"enabled": enabled}, TIMEOUT_RECORD_S)
+
+    def list_recordings(self) -> Tuple[str, CallResult]:
+        return "recordings", self._call("GET", "/v1/recordings", None, TIMEOUT_STATUS_S)
 
     def abort(self) -> Tuple[str, CallResult]:
         return "abort", self._call("POST", "/v1/abort", None, TIMEOUT_ABORT_S)

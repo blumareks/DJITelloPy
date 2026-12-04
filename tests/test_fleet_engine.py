@@ -39,6 +39,7 @@ class FakeDrone:
         self.requests = []             # (monotonic time, method, path, body)
         self.responses = {}            # path -> (status, json body)
         self.hold = {}                 # path -> threading.Event released to answer
+        self.raw = {}                  # path -> callable(handler) that writes its own response
         self.entered = threading.Event()
         owner = self
 
@@ -59,6 +60,8 @@ class FakeDrone:
                         pending.set()
                 else:
                     owner.entered.set()
+                if self.path in owner.raw:
+                    return owner.raw[self.path](self)
                 gate = owner.hold.get(self.path)
                 if gate is not None:
                     gate.wait(10)
@@ -453,6 +456,157 @@ def test_status_polling_keeps_keys_out_of_logs(fleet, certs):
     engine.start(configs(fleet), steps("takeoff"), str(certs[0] / "ca.pem"))
     engine.join(10)
     assert KEY1 not in "\n".join(engine.logs()) and KEY2 not in "\n".join(engine.logs())
+
+
+# ----- video and recording -----
+FILE1 = "tello-202611160629.mp4"
+FILE2 = "tello-202611160629-2.mp4"
+
+
+def test_set_recording_all_drones_logs_and_remembers_the_file(fleet, certs):
+    fleet[0].responses["/v1/recording"] = (200, {"recording": True, "file": FILE1})
+    fleet[1].responses["/v1/recording"] = (200, {"recording": True, "file": FILE2})
+    engine = FleetEngine()
+    results = engine.set_recording(configs(fleet), True, str(certs[0] / "ca.pem"))
+    assert [(r.ok, r.skipped, r.file) for r in results] == [(True, False, FILE1), (True, False, FILE2)]
+    for drone, key in zip(fleet, (KEY1, KEY2)):
+        assert [(r[1], r[2], r[3], r[4]) for r in drone.requests] == [
+            ("PUT", "/v1/recording", {"enabled": True}, key)]
+    lines = engine.logs()
+    assert any(l.endswith("drone 1, 127.0.0.1, record on, 200 recording on " + FILE1) for l in lines)
+    assert any(l.endswith("drone 2, 127.0.0.1, record on, 200 recording on " + FILE2) for l in lines)
+    assert engine.last_recording("127.0.0.1", fleet[0].port) == FILE1
+    assert engine.last_recording("127.0.0.1", str(fleet[1].port)) == FILE2
+    assert engine.state().status == "idle"
+
+
+def test_set_recording_off_for_one_drone_uses_its_number(fleet, certs):
+    fleet[1].responses["/v1/recording"] = (200, {"recording": False, "file": FILE2})
+    engine = FleetEngine()
+    results = engine.set_recording(configs(fleet)[1:], False, str(certs[0] / "ca.pem"), [2])
+    assert results[0].ok and results[0].file == FILE2
+    assert fleet[0].requests == []
+    assert fleet[1].requests[0][3] == {"enabled": False}
+    assert any("drone 2, 127.0.0.1, record off, 200 recording off " + FILE2 in l for l in engine.logs())
+
+
+def test_media_call_partial_failure_does_not_stop_the_others(fleet, certs):
+    fleet[0].responses["/v1/recording"] = (409, {"detail": "Live video is on"})
+    fleet[1].responses["/v1/recording"] = (200, {"recording": True, "file": FILE2})
+    engine = FleetEngine()
+    results = engine.set_recording(configs(fleet), True, str(certs[0] / "ca.pem"))
+    assert [r.ok for r in results] == [False, True]
+    assert results[0].file is None and "409" in results[0].text
+    assert engine.last_recording("127.0.0.1", fleet[0].port) is None
+    assert engine.last_recording("127.0.0.1", fleet[1].port) == FILE2
+
+
+def test_unreachable_drone_is_reported_as_a_failed_media_result(fleet, certs):
+    bad = [DroneConfig("127.0.0.1", fleet[0].port, "wrong-key-" + "z" * 30)]
+    result = FleetEngine().set_live_video(bad, True, str(certs[0] / "ca.pem"))[0]
+    assert not result.ok and not result.skipped and "401" in result.text
+
+
+def test_set_live_video_sends_put_video_and_ignores_bad_file_names(fleet, certs):
+    fleet[0].responses["/v1/video"] = (200, {"live_video": True, "file": "../../etc/passwd"})
+    engine = FleetEngine()
+    results = engine.set_live_video(configs(fleet)[:1], True, str(certs[0] / "ca.pem"))
+    assert results[0].ok and results[0].file is None
+    assert [(r[1], r[2], r[3]) for r in fleet[0].requests] == [("PUT", "/v1/video", {"enabled": True})]
+    assert any(l.endswith("drone 1, 127.0.0.1, video on, 200 live video on") for l in engine.logs())
+    engine.set_live_video(configs(fleet)[:1], False, str(certs[0] / "ca.pem"))
+    assert fleet[0].requests[-1][3] == {"enabled": False}
+    assert engine.last_recording("127.0.0.1", fleet[0].port) is None
+
+
+def test_media_calls_are_refused_while_a_script_runs(fleet, certs):
+    engine = FleetEngine()
+    ca = str(certs[0] / "ca.pem")
+    engine.start(configs(fleet), steps("sleep 30"), ca)
+    assert wait_for(lambda: engine.state().current_step == 1)
+    for call in (lambda: engine.set_recording(configs(fleet), True, ca),
+                 lambda: engine.set_live_video(configs(fleet), True, ca)):
+        results = call()
+        assert [(r.ok, r.skipped) for r in results] == [(False, True), (False, True)]
+    assert not any(r[2] in ("/v1/recording", "/v1/video") for d in fleet for r in d.requests)
+    engine.abort()
+    engine.join(10)
+
+
+def test_media_calls_with_no_drones_do_nothing():
+    engine = FleetEngine()
+    assert engine.set_recording([], True) == []
+    assert engine.set_live_video([], True) == []
+    assert engine.refresh_recordings([]) == []
+
+
+def test_refresh_recordings_remembers_the_newest_valid_file(fleet, certs):
+    fleet[0].responses["/v1/recordings"] = (200, {"files": ["../evil.mp4", FILE2, FILE1]})
+    fleet[1].responses["/v1/recordings"] = (200, {"files": []})
+    engine = FleetEngine()
+    assert engine.refresh_recordings(configs(fleet), str(certs[0] / "ca.pem")) == [FILE2, None]
+    assert engine.last_recording("127.0.0.1", fleet[0].port) == FILE2
+    assert engine.last_recording("127.0.0.1", fleet[1].port) is None
+    assert any(l.endswith("drone 1, 127.0.0.1, recordings, 200 3 recording(s)") for l in engine.logs())
+
+
+def test_refresh_recordings_works_while_a_script_runs(fleet, certs):
+    fleet[0].responses["/v1/recordings"] = (200, {"files": [FILE1]})
+    engine = FleetEngine()
+    ca = str(certs[0] / "ca.pem")
+    engine.start(configs(fleet), steps("sleep 30"), ca)
+    assert wait_for(lambda: engine.state().current_step == 1)
+    assert engine.refresh_recordings(configs(fleet)[:1], ca) == [FILE1]
+    engine.abort()
+    engine.join(10)
+
+
+def test_status_reports_recording_and_live_video_and_remembers_the_file(fleet, certs):
+    fleet[0].responses["/v1/status"] = (200, dict(STATUS_GROUND, recording=True,
+                                                  recording_file=FILE1, live_video=False))
+    fleet[1].responses["/v1/status"] = (200, dict(STATUS_GROUND, live_video=True))
+    engine = FleetEngine()
+    infos = engine.read_status(configs(fleet), str(certs[0] / "ca.pem"))
+    assert infos[0] == DroneInfo(True, False, 42, True, True, FILE1, False)
+    assert infos[1] == DroneInfo(True, False, 42, True, False, None, True)
+    assert engine.last_recording("127.0.0.1", fleet[0].port) == FILE1
+    lines = engine.logs()
+    assert any(l.endswith("status, 200 on ground, battery 42%, recording") for l in lines)
+    assert any(l.endswith("status, 200 on ground, battery 42%, live video") for l in lines)
+
+
+def test_status_from_an_old_service_has_no_media_fields(fleet, certs):
+    fleet[0].responses["/v1/status"] = (200, {"connected": True, "flying": True, "battery": 70})
+    info = FleetEngine().read_status(configs(fleet)[:1], str(certs[0] / "ca.pem"))[0]
+    assert (info.recording, info.recording_file, info.live_video) == (False, None, False)
+
+
+def test_status_ignores_a_malformed_recording_file(fleet, certs):
+    fleet[0].responses["/v1/status"] = (200, dict(STATUS_GROUND, recording_file="../x.mp4"))
+    engine = FleetEngine()
+    info = engine.read_status(configs(fleet)[:1], str(certs[0] / "ca.pem"))[0]
+    assert info.recording_file is None
+    assert engine.last_recording("127.0.0.1", fleet[0].port) is None
+
+
+def test_media_calls_keep_keys_out_of_logs(fleet, certs):
+    engine = FleetEngine()
+    ca = str(certs[0] / "ca.pem")
+    engine.set_recording(configs(fleet), True, ca)
+    engine.set_live_video(configs(fleet), True, ca)
+    engine.refresh_recordings(configs(fleet), ca)
+    text = "\n".join(engine.logs())
+    assert KEY1 not in text and KEY2 not in text
+
+
+def test_valid_recording_name():
+    from fleet_ui.client import valid_recording_name
+    for good in (FILE1, FILE2, "tello-20261116-062900.mp4"):
+        assert valid_recording_name(good)
+    for bad in ("", None, 5, "../tello-202611160629.mp4", "tello-202611160629.mp4/x",
+                "tello-2026111606.mp4", "tello-202611160629.mp4\n", "x.mp4", "tello-" + "1" * 80 + ".mp4"):
+        assert not valid_recording_name(bad)
+
 
 
 def test_check_drone():
